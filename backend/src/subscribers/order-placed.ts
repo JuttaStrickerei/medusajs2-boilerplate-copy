@@ -5,6 +5,7 @@ import { SubscriberArgs, type SubscriberConfig } from "@medusajs/framework"
 import { BACKEND_URL } from '../lib/constants'
 import { isPickupOrder } from '../lib/is-pickup'
 import { PICKUP_LOCATION, type FulfillmentType } from '../lib/pickup-info'
+import { getOrderPaymentMethodWorkflow } from '../workflows/get-order-payment-method'
 
 export default async function orderPlacedHandler({
   event: { data },
@@ -96,6 +97,10 @@ export default async function orderPlacedHandler({
       logger.error(`[OrderPlaced] Order confirmation email FAILED for order ${data.id}:`, error)
     }
 
+    // Zusatzdaten nur für die Büro-Mail (Rechnungsadresse, Versandart, Größe/Farbe,
+    // Zahlungsart). Jeweils eigener try: Fehlt etwas, geht die Mail trotzdem raus.
+    const adminDetails = await loadAdminOrderDetails(container, data.id, logger)
+
     // FIX: Send an additional admin notification without altering customer confirmation flow.
     await notificationModuleService.createNotifications({
       to: adminNotificationEmail,
@@ -110,6 +115,7 @@ export default async function orderPlacedHandler({
         order,
         shippingAddress,
         fulfillmentType,
+        ...adminDetails,
         adminOrderUrl: `${adminBaseUrl}/orders/${order.id}`,
         preview: `Neue Bestellung #${order.display_id}`,
       },
@@ -119,6 +125,79 @@ export default async function orderPlacedHandler({
     logger.error(`[OrderPlaced] Error sending order confirmation notification for order ${data.id}:`, error)
     // Don't throw - subscribers should never throw errors
   }
+}
+
+type AdminOrderDetails = {
+  billingAddress?: Record<string, unknown> | null
+  shippingMethods?: { name?: string | null; amount?: number | null }[]
+  itemOptions?: Record<string, { title: string; value: string }[]>
+  hasAccount?: boolean | null
+  paymentMethod?: string | null
+}
+
+async function loadAdminOrderDetails(
+  container: SubscriberArgs<{ id: string }>['container'],
+  orderId: string,
+  logger: Logger
+): Promise<AdminOrderDetails> {
+  const query = container.resolve(ContainerRegistrationKeys.QUERY)
+  const details: AdminOrderDetails = {}
+
+  try {
+    const {
+      data: [order],
+    } = await query.graph({
+      entity: 'order',
+      fields: [
+        'id',
+        'billing_address.*',
+        'shipping_methods.name',
+        'shipping_methods.amount',
+        'customer.has_account',
+      ],
+      filters: { id: orderId },
+    })
+    const plain = order ? JSON.parse(JSON.stringify(order)) : null
+    details.billingAddress = plain?.billing_address ?? null
+    details.shippingMethods = plain?.shipping_methods ?? []
+    details.hasAccount = plain?.customer?.has_account ?? null
+  } catch (error) {
+    logger.warn(`[OrderPlaced] Rechnungsadresse/Versandart für ${orderId} nicht geladen: ${(error as Error)?.message}`)
+  }
+
+  // Größe, Farbe … mit Namen der Option („Größe: M“). Ohne sie zeigt die Mail variant_title.
+  try {
+    const {
+      data: [order],
+    } = await query.graph({
+      entity: 'order',
+      fields: ['id', 'items.id', 'items.variant.options.value', 'items.variant.options.option.title'],
+      filters: { id: orderId },
+    })
+    const itemOptions: Record<string, { title: string; value: string }[]> = {}
+    for (const item of (order?.items ?? []) as any[]) {
+      const options = ((item?.variant?.options ?? []) as any[])
+        .filter((o) => o?.value)
+        .map((o) => ({ title: String(o?.option?.title ?? ''), value: String(o.value) }))
+      if (item?.id && options.length) {
+        itemOptions[item.id] = options
+      }
+    }
+    details.itemOptions = itemOptions
+  } catch (error) {
+    logger.warn(`[OrderPlaced] Variantenoptionen für ${orderId} nicht geladen: ${(error as Error)?.message}`)
+  }
+
+  try {
+    const { result } = await getOrderPaymentMethodWorkflow(container).run({
+      input: { order_id: orderId },
+    })
+    details.paymentMethod = result?.label ?? null
+  } catch (error) {
+    logger.warn(`[OrderPlaced] Zahlungsart für ${orderId} nicht ermittelt: ${(error as Error)?.message}`)
+  }
+
+  return details
 }
 
 export const config: SubscriberConfig = {
