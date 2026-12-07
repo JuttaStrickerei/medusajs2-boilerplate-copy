@@ -119,13 +119,19 @@ export const getCartId = async () => {
   return cookies.get("_medusa_cart_id")?.value
 }
 
+// „lax“ statt „strict“: Kommt jemand über einen Link von außen (Instagram,
+// Meta-Anzeige, E-Mail, zurück von Klarna/PayPal), schickt der Browser ein
+// strict-Cookie beim ersten Seitenaufruf nicht mit. Der Warenkorb wirkte dann
+// kurz leer, und ein Link auf die Kasse führte zurück zum Warenkorb. „lax“ ist beim ersten
+// Aufruf dabei, bleibt aber bei fremden POST-Anfragen und eingebetteten
+// Abfragen weg; Änderungen am Warenkorb laufen nur über Server-Actions (POST).
 export const setCartId = async (cartId: string) => {
   const cookies = await nextCookies()
   cookies.set("_medusa_cart_id", cartId, {
     path: "/",
     maxAge: 60 * 60 * 24 * 7,
     httpOnly: true,
-    sameSite: "strict",
+    sameSite: "lax",
     secure: process.env.NODE_ENV === "production",
   })
 }
